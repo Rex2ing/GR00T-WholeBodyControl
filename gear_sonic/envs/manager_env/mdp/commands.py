@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import glob
 import os
+import re
 from typing import TYPE_CHECKING
 
 import easydict
@@ -32,6 +33,7 @@ import torch
 from gear_sonic.envs.env_utils import joint_utils
 from gear_sonic.isaac_utils import rotations
 from gear_sonic.trl.utils import common, order_converter, torch_transform
+from gear_sonic.utils.compliance import compliance_wrench, evaluate_joint_curve
 from gear_sonic.utils.motion_lib import motion_lib_robot
 
 if TYPE_CHECKING:
@@ -616,6 +618,13 @@ class TrackingCommand(CommandTerm):
                 self.num_envs, self.num_rays_x, self.num_rays_y, 3, device=self.device
             )
 
+    def _get_motion_data(self, getter, motion_ids, motion_steps, *, env_ids=None):
+        """Read references; subclasses can override without changing library tensors.
+
+        Subset queries must pass env_ids because motion IDs can repeat.
+        """
+        return getattr(self.motion_lib, getter)(motion_ids, motion_steps)
+
     # =========================================================================
     # Offline (kinematic-only) factory
     # =========================================================================
@@ -835,11 +844,13 @@ class TrackingCommand(CommandTerm):
             self.motion_ids[env_ids]
         )
         self.time_steps[env_ids] = 0
-        self.body_pos_relative_w[env_ids] = self.motion_lib.get_body_pos_w(
-            self.motion_ids[env_ids], self.motion_start_time_steps[env_ids]
+        self.body_pos_relative_w[env_ids] = self._get_motion_data(
+            "get_body_pos_w",
+            self.motion_ids[env_ids], self.motion_start_time_steps[env_ids], env_ids=env_ids
         )
-        self.body_quat_relative_w[env_ids] = self.motion_lib.get_body_quat_w(
-            self.motion_ids[env_ids], self.motion_start_time_steps[env_ids]
+        self.body_quat_relative_w[env_ids] = self._get_motion_data(
+            "get_body_quat_w",
+            self.motion_ids[env_ids], self.motion_start_time_steps[env_ids], env_ids=env_ids
         )
 
     @property
@@ -984,11 +995,12 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_future_frames * num_dof + num_future_frames * num_bodies * 3)``.
         """
-        body_pos_multi_frame = self.motion_lib.get_body_pos_w(
+        body_pos_multi_frame = self._get_motion_data(
+            "get_body_pos_w",
             self.future_motion_ids, self.future_time_steps
         ).view(self.num_envs, self.num_future_frames, self.num_bodies, 3)
         anchor_pos_multi_frame = (
-            self.motion_lib.get_body_pos_w(self.future_motion_ids, self.future_time_steps)[
+            self._get_motion_data("get_body_pos_w", self.future_motion_ids, self.future_time_steps)[
                 :, self.motion_anchor_body_index
             ]
             .view(self.num_envs, self.num_future_frames, 1, 3)
@@ -1013,11 +1025,12 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_future_frames * num_dof + num_future_frames * num_bodies * 3)``.
         """
-        body_pos_multi_frame = self.motion_lib.get_body_pos_w(
+        body_pos_multi_frame = self._get_motion_data(
+            "get_body_pos_w",
             self.future_motion_ids, self.future_time_steps
         ).reshape(self.num_envs, -1)
         anchor_pos_multi_frame = (
-            self.motion_lib.get_body_pos_w(self.future_motion_ids, self.future_time_steps)[
+            self._get_motion_data("get_body_pos_w", self.future_motion_ids, self.future_time_steps)[
                 :, self.motion_anchor_body_index
             ]
             .view(self.num_envs, self.num_future_frames, 1, 3)
@@ -1031,7 +1044,7 @@ class TrackingCommand(CommandTerm):
 
     # @property
     # def command_multi_future_joint_body_diff_pos(self) -> torch.Tensor:
-    #     body_pos_w = self.motion_lib.get_body_pos_w(self.future_motion_ids, self.future_time_steps).view(self.num_envs, self.num_future_frames, -1, 3)  # noqa: E501
+    #     body_pos_w = self.motion_lib.get_body_pos_w( self.future_motion_ids, self.future_time_steps).view(self.num_envs, self.num_future_frames, -1, 3)  # noqa: E501
     #     body_pos_w_env = body_pos_w + self._env.scene.env_origins[:, None, None, :]
     #     body_pos_dif = body_pos_w_env - self.robot_body_pos_w[:, None, :, :]
     #     body_pos_relative_to_robot_anchor_multi_frame = quat_apply_yaw(quat_inv(self.robot_anchor_quat_w.repeat(1, self.num_future_frames, self.num_bodies, 1)), body_pos_dif).reshape(self.num_envs, -1)  # noqa: E501
@@ -1107,7 +1120,8 @@ class TrackingCommand(CommandTerm):
         N, F, B = self.num_envs, self.num_future_frames, self.num_bodies_full
 
         # Get full body positions in world frame for all future frames
-        body_pos_w = self.motion_lib.get_body_pos_w_full(
+        body_pos_w = self._get_motion_data(
+            "get_body_pos_w_full",
             self.future_motion_ids, self.future_time_steps
         ).view(N, F, B, 3)
 
@@ -1121,7 +1135,8 @@ class TrackingCommand(CommandTerm):
         anchor_pos_projected_expanded = anchor_pos_projected.view(N, F, 1, 3).expand(N, F, B, 3)
 
         # Get anchor quaternions for each future frame
-        body_quat_w = self.motion_lib.get_body_quat_w_full(
+        body_quat_w = self._get_motion_data(
+            "get_body_quat_w_full",
             self.future_motion_ids, self.future_time_steps
         ).view(N, F, B, 4)
         anchor_quat_w = body_quat_w[:, :, anchor_body_idx_full, :]  # [N, F, 4]
@@ -1157,7 +1172,8 @@ class TrackingCommand(CommandTerm):
         N, F, B = self.num_envs, self.num_future_frames, self.num_bodies_full
 
         # Get full body quaternions in world frame for all future frames
-        body_quat_w = self.motion_lib.get_body_quat_w_full(
+        body_quat_w = self._get_motion_data(
+            "get_body_quat_w_full",
             self.future_motion_ids, self.future_time_steps
         ).view(N, F, B, 4)
 
@@ -1740,7 +1756,8 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_dof)``.
         """
-        return self.motion_lib.get_dof_pos(
+        return self._get_motion_data(
+            "get_dof_pos",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
 
@@ -1751,19 +1768,20 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_future_frames * num_dof)``.
         """
-        return self.motion_lib.get_dof_pos(self.future_motion_ids, self.future_time_steps).view(
+        return self._get_motion_data("get_dof_pos", self.future_motion_ids, self.future_time_steps).view(
             self.num_envs, -1
         )
 
     @property
     def joint_pos_multi_future_for_smpl(self) -> torch.Tensor:
-        return self.motion_lib.get_dof_pos(
+        return self._get_motion_data(
+            "get_dof_pos",
             self.smpl_future_motion_ids, self.smpl_future_time_steps
         ).view(self.num_envs, -1)
 
     @property
     def joint_pos_lower_body_multi_future(self) -> torch.Tensor:
-        return self.motion_lib.get_dof_pos(self.future_motion_ids, self.future_time_steps)[
+        return self._get_motion_data("get_dof_pos", self.future_motion_ids, self.future_time_steps)[
             ..., self.lower_joint_isaaclab_indices
         ].view(self.num_envs, -1)
 
@@ -1774,7 +1792,8 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_dof)``.
         """
-        return self.motion_lib.get_dof_vel(
+        return self._get_motion_data(
+            "get_dof_vel",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
 
@@ -1785,7 +1804,7 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_future_frames * num_dof)``.
         """
-        return self.motion_lib.get_dof_vel(self.future_motion_ids, self.future_time_steps).view(
+        return self._get_motion_data("get_dof_vel", self.future_motion_ids, self.future_time_steps).view(
             self.num_envs, -1
         )
 
@@ -1815,7 +1834,7 @@ class TrackingCommand(CommandTerm):
 
     @property
     def joint_vel_lower_body_multi_future(self) -> torch.Tensor:
-        return self.motion_lib.get_dof_vel(self.future_motion_ids, self.future_time_steps)[
+        return self._get_motion_data("get_dof_vel", self.future_motion_ids, self.future_time_steps)[
             ..., self.lower_joint_isaaclab_indices
         ].view(self.num_envs, -1)
 
@@ -1827,7 +1846,8 @@ class TrackingCommand(CommandTerm):
             Tensor of shape ``(num_envs, num_bodies, 3)``.
         """
         return (
-            self.motion_lib.get_body_pos_w(
+            self._get_motion_data(
+                "get_body_pos_w",
                 self.motion_ids, self.motion_start_time_steps + self.time_steps
             )
             + self._env.scene.env_origins[:, None, :]
@@ -1840,7 +1860,8 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_future_frames * num_bodies * 3)``.
         """
-        body_pos_w = self.motion_lib.get_body_pos_w(
+        body_pos_w = self._get_motion_data(
+            "get_body_pos_w",
             self.future_motion_ids, self.future_time_steps
         ).view(self.num_envs, self.num_future_frames, -1, 3)
         body_pos_w_env = body_pos_w + self._env.scene.env_origins[:, None, None, :]
@@ -1853,7 +1874,8 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_bodies, 3)``.
         """
-        body_pos_w = self.motion_lib.get_body_pos_w(
+        body_pos_w = self._get_motion_data(
+            "get_body_pos_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
         body_pos_w_env = body_pos_w + self._env.scene.env_origins[:, None, :]
@@ -1862,7 +1884,8 @@ class TrackingCommand(CommandTerm):
 
     @property
     def body_pos_dif_w_multi_future(self) -> torch.Tensor:
-        body_pos_w = self.motion_lib.get_body_pos_w(
+        body_pos_w = self._get_motion_data(
+            "get_body_pos_w",
             self.future_motion_ids, self.future_time_steps
         ).view(self.num_envs, self.num_future_frames, -1, 3)
         body_pos_w_env = body_pos_w + self._env.scene.env_origins[:, None, None, :]
@@ -1925,19 +1948,21 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_bodies, 4)``.
         """
-        return self.motion_lib.get_body_quat_w(
+        return self._get_motion_data(
+            "get_body_quat_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
 
     @property
     def body_quat_w_multi_future(self) -> torch.Tensor:
-        return self.motion_lib.get_body_quat_w(self.future_motion_ids, self.future_time_steps).view(
+        return self._get_motion_data("get_body_quat_w", self.future_motion_ids, self.future_time_steps).view(
             self.num_envs, -1
         )
 
     @property
     def body_quat_dif_w(self) -> torch.Tensor:
-        body_quat_w = self.motion_lib.get_body_quat_w(
+        body_quat_w = self._get_motion_data(
+            "get_body_quat_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
         body_quat_dif = quat_mul(quat_inv(body_quat_w), self.robot_body_quat_w)
@@ -1945,7 +1970,8 @@ class TrackingCommand(CommandTerm):
 
     @property
     def body_quat_dif_w_multi_future(self) -> torch.Tensor:
-        ref_body_quat_w = self.motion_lib.get_body_quat_w(
+        ref_body_quat_w = self._get_motion_data(
+            "get_body_quat_w",
             self.future_motion_ids, self.future_time_steps
         ).view(self.num_envs, self.num_future_frames, -1, 4)
         robot_body_quat_w = self.robot_body_quat_w.view(
@@ -2116,13 +2142,15 @@ class TrackingCommand(CommandTerm):
 
     @property
     def body_lin_vel_w(self) -> torch.Tensor:
-        return self.motion_lib.get_body_lin_vel_w(
+        return self._get_motion_data(
+            "get_body_lin_vel_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
 
     @property
     def body_lin_vel_w_multi_future(self) -> torch.Tensor:
-        return self.motion_lib.get_body_lin_vel_w(
+        return self._get_motion_data(
+            "get_body_lin_vel_w",
             self.future_motion_ids, self.future_time_steps
         ).view(self.num_envs, -1)
 
@@ -2144,13 +2172,15 @@ class TrackingCommand(CommandTerm):
 
     @property
     def body_ang_vel_w(self) -> torch.Tensor:
-        return self.motion_lib.get_body_ang_vel_w(
+        return self._get_motion_data(
+            "get_body_ang_vel_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
 
     @property
     def body_ang_vel_w_multi_future(self) -> torch.Tensor:
-        return self.motion_lib.get_body_ang_vel_w(
+        return self._get_motion_data(
+            "get_body_ang_vel_w",
             self.future_motion_ids, self.future_time_steps
         ).view(self.num_envs, -1)
 
@@ -2178,7 +2208,8 @@ class TrackingCommand(CommandTerm):
             Tensor of shape ``(num_envs, 3)``.
         """
         return (
-            self.motion_lib.get_body_pos_w(
+            self._get_motion_data(
+                "get_body_pos_w",
                 self.motion_ids, self.motion_start_time_steps + self.time_steps
             )[:, self.motion_anchor_body_index]
             + self._env.scene.env_origins
@@ -2191,7 +2222,8 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_future_frames * 3)``.
         """
-        anchor_pos_w = self.motion_lib.get_body_pos_w(
+        anchor_pos_w = self._get_motion_data(
+            "get_body_pos_w",
             self.future_motion_ids, self.future_time_steps
         )[:, self.motion_anchor_body_index].view(self.num_envs, self.num_future_frames, -1)
         anchor_pos_w_env = anchor_pos_w + self._env.scene.env_origins[:, None, :]
@@ -2204,7 +2236,8 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, 4)``.
         """
-        return self.motion_lib.get_body_quat_w(
+        return self._get_motion_data(
+            "get_body_quat_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )[:, self.motion_anchor_body_index]
 
@@ -2215,7 +2248,7 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_future_frames * 4)``.
         """
-        return self.motion_lib.get_body_quat_w(self.future_motion_ids, self.future_time_steps)[
+        return self._get_motion_data("get_body_quat_w", self.future_motion_ids, self.future_time_steps)[
             :, self.motion_anchor_body_index
         ].reshape(self.num_envs, -1)
 
@@ -2252,55 +2285,60 @@ class TrackingCommand(CommandTerm):
 
     @property
     def anchor_lin_vel_w(self) -> torch.Tensor:
-        return self.motion_lib.get_body_lin_vel_w(
+        return self._get_motion_data(
+            "get_body_lin_vel_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )[:, self.motion_anchor_body_index]
 
     @property
     def anchor_lin_vel_w_multi_future(self) -> torch.Tensor:
-        return self.motion_lib.get_body_lin_vel_w(self.future_motion_ids, self.future_time_steps)[
+        return self._get_motion_data("get_body_lin_vel_w", self.future_motion_ids, self.future_time_steps)[
             :, self.motion_anchor_body_index
         ].view(self.num_envs, -1)
 
     @property
     def anchor_ang_vel_w(self) -> torch.Tensor:
-        return self.motion_lib.get_body_ang_vel_w(
+        return self._get_motion_data(
+            "get_body_ang_vel_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )[:, self.motion_anchor_body_index]
 
     @property
     def anchor_ang_vel_w_multi_future(self) -> torch.Tensor:
-        return self.motion_lib.get_body_ang_vel_w(self.future_motion_ids, self.future_time_steps)[
+        return self._get_motion_data("get_body_ang_vel_w", self.future_motion_ids, self.future_time_steps)[
             :, self.motion_anchor_body_index
         ].view(self.num_envs, -1)
 
     @property
     def vr_3point_body_quat_w(self) -> torch.Tensor:
-        return self.motion_lib.get_body_quat_w(
+        return self._get_motion_data(
+            "get_body_quat_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )[:, self.vr_3point_body_indices_motion]
 
     @property
     def reward_point_body_quat_w(self) -> torch.Tensor:
-        return self.motion_lib.get_body_quat_w(
+        return self._get_motion_data(
+            "get_body_quat_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )[:, self.reward_point_body_indices_motion]
 
     @property
     def vr_3point_body_quat_w_multi_future(self) -> torch.Tensor:
-        return self.motion_lib.get_body_quat_w(self.future_motion_ids, self.future_time_steps)[
+        return self._get_motion_data("get_body_quat_w", self.future_motion_ids, self.future_time_steps)[
             :, self.vr_3point_body_indices_motion
         ].view(self.num_envs, self.num_future_frames, len(self.cfg.vr_3point_body), -1)
 
     @property
     def head_orn_w_multi_future(self) -> torch.Tensor:
-        return self.motion_lib.get_body_quat_w(self.future_motion_ids, self.future_time_steps)[
+        return self._get_motion_data("get_body_quat_w", self.future_motion_ids, self.future_time_steps)[
             :, self.vr_3point_body_indices_motion[2]
         ].view(self.num_envs, self.num_future_frames, -1)
 
     @property
     def reward_point_body_pos_w(self) -> torch.Tensor:
-        reward_point_original = self.motion_lib.get_body_pos_w(
+        reward_point_original = self._get_motion_data(
+            "get_body_pos_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )[:, self.reward_point_body_indices_motion]
         return (
@@ -2319,7 +2357,8 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, 3, 3)``.
         """
-        vr_3point_original = self.motion_lib.get_body_pos_w(
+        vr_3point_original = self._get_motion_data(
+            "get_body_pos_w",
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )[:, self.vr_3point_body_indices_motion]
         return (
@@ -2335,7 +2374,8 @@ class TrackingCommand(CommandTerm):
         Returns:
             Tensor of shape ``(num_envs, num_future_frames, 3, 3)``.
         """
-        vr_3point_original = self.motion_lib.get_body_pos_w(
+        vr_3point_original = self._get_motion_data(
+            "get_body_pos_w",
             self.future_motion_ids, self.future_time_steps
         )[:, self.vr_3point_body_indices_motion].view(
             self.num_envs, self.num_future_frames, len(self.cfg.vr_3point_body), -1
@@ -3532,6 +3572,543 @@ class TrackingCommand(CommandTerm):
         self.motion_num_steps = self.motion_lib.get_time_step_total(motion_ids)
 
 
+class TrackingComplianceCommand(TrackingCommand):
+    """Per-environment compliance references on top of SONIC motion tracking.
+
+    Follows MotionTrackingComplianceCommand in motion_tracking/compliance at
+    0526770. Existing reference accessors expose modified targets; deployment
+    observations must explicitly use get_reference(source="original") for the
+    original instruction. No shared motion-library tensor is modified.
+
+    IsaacLab computes commands at the control rate. Wrenches are refreshed there
+    (and by SONIC's pre-physics cursor hook) and held in the articulation's
+    persistent buffer across physics substeps. apply_compliance_forces() can also
+    be called by a physics-substep hook for feedback at the physics rate.
+    """
+
+    cfg: TrackingComplianceCommandCfg
+
+    def __init__(self, cfg, env, max_num_load_motions=None):
+        self._compliance_ready = False
+        super().__init__(cfg, env, max_num_load_motions)
+        if self.has_dof_mismatch:
+            raise ValueError("TrackingComplianceCommand requires matching robot/motion DOFs")
+        if cfg.modify_fps <= 0 or abs(cfg.modify_fps * env.step_dt - 1.0) > 1e-6:
+            raise ValueError("modify_fps must match the SONIC control/motion rate")
+        if abs(self.motion_lib.m_cfg.target_fps - cfg.modify_fps) > 1e-6:
+            raise ValueError("modify_fps must match motion_lib_cfg.target_fps")
+        for name in (
+            "modify_b_dataset_prob",
+            "modify_resample_prob",
+            "modify_joint_left_prob",
+            "modify_joint_right_prob",
+        ):
+            if not 0 <= getattr(cfg, name) <= 1:
+                raise ValueError(f"{name} must be in [0, 1]")
+        if not 2 <= cfg.modify_ac_len_range[0] <= cfg.modify_ac_len_range[1]:
+            raise ValueError("modify_ac_len_range must satisfy 2 <= min <= max")
+        if not 0 < cfg.modify_b_ratio_range[0] <= cfg.modify_b_ratio_range[1] < 1:
+            raise ValueError("modify_b_ratio_range must lie strictly inside (0, 1)")
+        if not 0 < cfg.force_threshold_range[0] <= cfg.force_threshold_range[1]:
+            raise ValueError("force_threshold_range must be positive and ordered")
+        if (
+            cfg.modify_max_frames < 3
+            or cfg.modify_resample_countdown_steps < 1
+            or cfg.modify_joint_pos_bank_size < 1
+        ):
+            raise ValueError("Modification window, countdown and pose bank sizes must be positive")
+        if cfg.net_limit_full_progress <= 0 or cfg.curriculum_steps is not None and cfg.curriculum_steps <= 0:
+            raise ValueError("Curriculum durations must be positive")
+        if cfg.reference_standing_height <= 0 or min(cfg.net_force_limit_max, cfg.net_torque_limit_max) < 0:
+            raise ValueError("Standing height must be positive and wrench limits nonnegative")
+
+        def joint_ids(patterns):
+            ids = [
+                i for i, name in enumerate(self.robot.joint_names) if any(re.fullmatch(p, name) for p in patterns)
+            ]
+            if not ids:
+                raise ValueError(f"No robot joints match compliance patterns: {patterns}")
+            return torch.tensor(ids, device=self.device, dtype=torch.long)
+
+        self.modify_joint_left_ids = joint_ids(cfg.modify_joint_left_patterns)
+        self.modify_joint_right_ids = joint_ids(cfg.modify_joint_right_patterns)
+        if set(self.modify_joint_left_ids.tolist()) & set(self.modify_joint_right_ids.tolist()):
+            raise ValueError("Left and right compliance joint sets must be disjoint")
+        force_names = list(cfg.upper_force_body_names or cfg.vr_3point_body[:2])
+        if not force_names or len(set(force_names)) != len(force_names):
+            raise ValueError("Compliance force bodies must be nonempty and unique")
+        if cfg.compliance_torso_body in force_names:
+            raise ValueError("The compensation torso must be distinct from the force bodies")
+        self.upper_force_body_ids = [self.robot.body_names.index(n) for n in force_names]
+        self.torso_body_id = self.robot.body_names.index(cfg.compliance_torso_body)
+        self._wrench_body_ids = self.upper_force_body_ids + [self.torso_body_id]
+        self._feet_reference_ids = [self.robot.body_names.index(n) for n in cfg.feet_body_names]
+        if not self._feet_reference_ids:
+            raise ValueError("Compliance suitability requires feet_body_names")
+
+        # Move a private tensor view; the library's loader may still need CPU FK.
+        self._compliance_fk = copy.copy(self.motion_lib.mesh_parsers).to(self.device)
+        if self._compliance_fk.num_dof != self.robot_num_dof:
+            raise ValueError("Compliance FK and robot must have the same DOF count")
+        self._fk_body_ids = [self._compliance_fk.body_names_augment.index(n) for n in self.robot.body_names]
+        # The existing qpos FK requires one hinge body per DOF (plus the root).
+        if self._compliance_fk.num_bodies != self.robot_num_dof + 1:
+            raise ValueError("Compliance qpos FK requires one body per hinge plus the free root")
+        self._tracked_reference_ids = list(self.body_indexes_data)
+        dependencies = torch.zeros(self._compliance_fk.num_bodies_augment, self.robot_num_dof, dtype=torch.bool)
+        for index, parent in enumerate(self._compliance_fk._parents.tolist()):
+            if 0 < index <= self.robot_num_dof:
+                dependencies[index, index - 1] = True
+            if parent >= 0:
+                dependencies[index] |= dependencies[parent]
+        self._compliance_body_joint_deps = (
+            dependencies[self._fk_body_ids][:, self.mujoco_to_isaaclab_dof].float().to(self.device)
+        )
+
+        n, j = self.num_envs, self.robot_num_dof
+        self.compliance_flag = torch.zeros(n, dtype=torch.bool, device=self.device)
+        self.modify_suitable_flags = torch.zeros_like(self.compliance_flag)
+        self.modify_countdown = torch.randint(cfg.modify_resample_countdown_steps, (n,), device=self.device)
+        self.force_threshold = torch.zeros(n, 1, device=self.device)
+        self.force_kp = torch.zeros_like(self.force_threshold)
+        self._curve_knots = torch.zeros(n, 4, dtype=torch.long, device=self.device)
+        self._curve_poses = torch.zeros(n, 3, j, device=self.device)
+        self._curve_joint_mask = torch.zeros(n, j, dtype=torch.bool, device=self.device)
+        self._curve_motion_ids = torch.full((n,), -1, dtype=torch.long, device=self.device)
+        self._curve_start_steps = torch.full_like(self._curve_motion_ids, -1)
+        self.upper_force_applied = torch.zeros(n, len(force_names), 3, device=self.device)
+        self.torso_force_applied = torch.zeros(n, 3, device=self.device)
+        self.torso_torque_applied = torch.zeros_like(self.torso_force_applied)
+        self.net_force_limit = torch.zeros((), device=self.device)
+        self.net_torque_limit = torch.zeros((), device=self.device)
+        self._reference_cache = {}
+        self._resampling_compliance = False
+        self._manual_compliance_schedule = False
+        self._pose_bank_version = None
+        self._reference_library_version = self.motion_lib.dof_pos.data_ptr()
+        self._compliance_ready = True
+        self._set_wrench_limits(0.0)
+        for name in ("compliance_active", "compliance_force", "compliance_net_force_limit"):
+            self.metrics[name] = torch.zeros(n, device=self.device)
+
+    @classmethod
+    def create_offline(cls, *args, **kwargs):
+        raise NotImplementedError(
+            "Compliance requires a spawned articulation; use TrackingCommand.create_offline for raw motion"
+        )
+
+    def _env_indices(self, env_ids):
+        if env_ids is None or isinstance(env_ids, slice):
+            return torch.arange(self.num_envs, device=self.device)[env_ids if env_ids is not None else slice(None)]
+        return torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
+
+    def _clear_reference_cache(self):
+        self._reference_cache.clear()
+
+    def _get_motion_data(self, getter, motion_ids, motion_steps, *, env_ids=None):
+        if not self._compliance_ready or self._resampling_compliance:
+            return super()._get_motion_data(getter, motion_ids, motion_steps, env_ids=env_ids)
+        if env_ids is not None:
+            ref = self.get_reference(env_ids=env_ids, steps=motion_steps)
+        else:
+            if motion_ids is self.motion_ids:
+                horizon = "current"
+            elif motion_ids is self.future_motion_ids:
+                horizon = "future"
+            elif motion_ids is self.smpl_future_motion_ids:
+                horizon = "smpl"
+            else:
+                raise ValueError("Subset compliance queries must supply env_ids")
+            ref = self.get_reference(horizon=horizon)
+        field = {
+            "get_dof_pos": "joint_pos",
+            "get_dof_vel": "joint_vel",
+            "get_body_pos_w": "body_pos_w",
+            "get_body_quat_w": "body_quat_w",
+            "get_body_lin_vel_w": "body_lin_vel_w",
+            "get_body_ang_vel_w": "body_ang_vel_w",
+            "get_body_pos_w_full": "body_pos_w",
+            "get_body_quat_w_full": "body_quat_w",
+        }[getter]
+        value = ref[field]
+        if field.startswith("body_") and not getter.endswith("_full"):
+            value = value[:, self._tracked_reference_ids]
+        return value
+
+    def _raw_reference(self, motion_ids, steps):
+        return {
+            "joint_pos": self.motion_lib.get_dof_pos(motion_ids, steps),
+            "joint_vel": self.motion_lib.get_dof_vel(motion_ids, steps),
+            "body_pos_w": self.motion_lib.get_body_pos_w_full(motion_ids, steps),
+            "body_quat_w": self.motion_lib.get_body_quat_w_full(motion_ids, steps),
+            "body_lin_vel_w": self.motion_lib.get_body_lin_vel_w_full(motion_ids, steps),
+            "body_ang_vel_w": self.motion_lib.get_body_ang_vel_w_full(motion_ids, steps),
+        }
+
+    @torch.no_grad()
+    def get_reference(self, *, source="modified", horizon="current", env_ids=None, steps=None):
+        """Return flat references in IsaacLab order, without environment origins.
+
+        horizon is current/future/smpl (SONIC's configured frame layouts).
+        For custom absolute motion-frame indices, supply steps shaped [E] or
+        [E, F] and matching env_ids. Original references never include augmentation.
+        Returned tensors are read-only to callers. No teacher/student network or
+        observation schema is changed by this command.
+        """
+        if source not in ("original", "modified"):
+            raise ValueError("source must be original or modified")
+        cache_key = (source, horizon) if env_ids is None and steps is None else None
+        if cache_key in self._reference_cache:
+            return self._reference_cache[cache_key]
+        ids = self._env_indices(env_ids)
+        if not ids.numel():
+            return self._raw_reference(ids, ids)
+        if steps is None:
+            current = self.motion_start_time_steps[ids] + self.time_steps[ids]
+            if horizon == "current":
+                steps = current[:, None]
+            elif horizon in ("future", "smpl"):
+                offsets = self.future_time_steps_init if horizon == "future" else self.smpl_future_time_steps_init
+                steps = current[:, None] + offsets[ids]
+            else:
+                raise ValueError("horizon must be current, future or smpl")
+        steps = torch.as_tensor(steps, device=self.device, dtype=torch.long).reshape(len(ids), -1)
+        env_rows = ids[:, None].expand_as(steps).reshape(-1)
+        motion_ids = self.motion_ids[env_rows]
+        lengths = self.motion_lib.get_time_step_total(motion_ids)
+        steps = torch.minimum(steps.reshape(-1).clamp_min(0), lengths - 1)
+        raw = self._raw_reference(motion_ids, steps)
+        result = raw
+        enabled = self.compliance_flag[env_rows] & (not self.is_evaluating or self.cfg.compliance_in_eval)
+        if source == "modified" and enabled.any():
+            poses, active = evaluate_joint_curve(
+                steps,
+                raw["joint_pos"],
+                self._curve_knots[env_rows],
+                self._curve_poses[env_rows],
+                self._curve_joint_mask[env_rows] & enabled[:, None],
+            )
+            selected = active.nonzero().flatten()
+            if selected.numel():
+                result = {name: value.clone() for name, value in raw.items()}
+                rows = env_rows[selected]
+                mids = motion_ids[selected]
+                times = steps[selected]
+                neighbours = torch.stack(
+                    ((times - 1).clamp_min(0), times, torch.minimum(times + 1, lengths[selected] - 1)), 1
+                )
+                mids3 = mids[:, None].expand_as(neighbours).reshape(-1)
+                rows3 = rows[:, None].expand_as(neighbours).reshape(-1)
+                raw3 = self._raw_reference(mids3, neighbours.reshape(-1))
+                q3, _ = evaluate_joint_curve(
+                    neighbours.reshape(-1),
+                    raw3["joint_pos"],
+                    self._curve_knots[rows3],
+                    self._curve_poses[rows3],
+                    self._curve_joint_mask[rows3],
+                )
+                limits = self.robot.data.soft_joint_pos_limits[rows3]
+                q3 = torch.where(
+                    self._curve_joint_mask[rows3], q3.clamp(limits[..., 0], limits[..., 1]), raw3["joint_pos"]
+                )
+                root_pos = raw3["body_pos_w"][:, 0]
+                root_quat = raw3["body_quat_w"][:, 0]
+                qpos = torch.cat((root_pos, root_quat, q3[:, self.isaaclab_to_mujoco_dof]), -1)
+                body_pos, body_mat = self._compliance_fk.qpos_to_global_transforms(qpos, include_extended=True)
+                body_pos = body_pos[:, self._fk_body_ids].reshape(len(selected), 3, self.robot.num_bodies, 3)
+                body_quat = rotations.matrix_to_quaternion(body_mat[:, self._fk_body_ids]).reshape(
+                    len(selected), 3, self.robot.num_bodies, 4
+                )
+                dt = ((neighbours[:, 2] - neighbours[:, 0]).clamp_min(1) / self.cfg.modify_fps)[:, None, None]
+                joint_vel = (q3.reshape(len(selected), 3, -1)[:, 2] - q3.reshape(len(selected), 3, -1)[:, 0]) / dt[
+                    :, 0
+                ]
+                endpoint = (times == self._curve_knots[rows, 0]) | (times == self._curve_knots[rows, 3])
+                joint_mask = self._curve_joint_mask[rows] & ~endpoint[:, None]
+                result["joint_pos"][selected] = q3.reshape(len(selected), 3, -1)[:, 1]
+                result["joint_vel"][selected] = torch.where(joint_mask, joint_vel, raw["joint_vel"][selected])
+                # Preserve exact raw data on bodies outside the selected joint subtrees.
+                affected = (
+                    self._curve_joint_mask[rows].float() @ self._compliance_body_joint_deps.T > 0
+                ).unsqueeze(-1)
+                omega = (
+                    torch_transform.quaternion_to_angle_axis(quat_mul(body_quat[:, 2], quat_inv(body_quat[:, 0])))
+                    / dt
+                )
+                for field, value in (
+                    ("body_pos_w", body_pos[:, 1]),
+                    ("body_quat_w", body_quat[:, 1]),
+                    ("body_lin_vel_w", (body_pos[:, 2] - body_pos[:, 0]) / dt),
+                    ("body_ang_vel_w", omega),
+                ):
+                    result[field][selected] = torch.where(affected, value, raw[field][selected])
+        if cache_key is not None:
+            self._reference_cache[cache_key] = result
+        return result
+
+    def compliance_flag_obs(self):
+        """[enabled, enabled * force threshold, enabled * force_kp], shape [E, 3]."""
+        flag = self.compliance_flag[:, None].to(self.force_threshold.dtype)
+        if self.is_evaluating and not self.cfg.compliance_in_eval:
+            flag = torch.zeros_like(flag)
+        return torch.cat((flag, self.force_threshold * flag, self.force_kp * flag), -1)
+
+    def _suitable_modification(self, ids):
+        suitable = torch.zeros(len(ids), dtype=torch.bool, device=self.device)
+        scale = 1.0
+        if self.cfg.scale_height_thresholds:
+            scale = (
+                float((self.robot.data.default_root_state[0, 2] - self._env.scene.env_origins[0, 2]).item())
+                / self.cfg.reference_standing_height
+            )
+        for begin in range(0, len(ids), 64):
+            batch = ids[begin : begin + 64]
+            times = self.motion_start_time_steps[batch, None] + torch.arange(
+                self.cfg.modify_max_frames, device=self.device
+            )
+            lengths = self.motion_lib.get_time_step_total(self.motion_ids[batch])
+            times = torch.minimum(times, lengths[:, None] - 1)
+            mids = self.motion_ids[batch, None].expand_as(times).reshape(-1)
+            frames = times.reshape(-1)
+            root = self.motion_lib.get_root_pos_w(mids, frames).reshape(len(batch), -1, 3)
+            vel = self.motion_lib.get_root_lin_vel_w(mids, frames).reshape(len(batch), -1, 3)
+            ang = self.motion_lib.get_root_ang_vel_w(mids, frames).reshape(len(batch), -1, 3)
+            feet = self.motion_lib.get_body_pos_w_full(mids, frames)[:, self._feet_reference_ids, 2].reshape(
+                len(batch), -1
+            )
+            low, high = self.cfg.modify_root_height_range
+            suitable[begin : begin + len(batch)] = (
+                ((root[..., 2] >= low * scale) & (root[..., 2] <= high * scale)).all(1)
+                & (vel.norm(dim=-1) < self.cfg.modify_root_speed_max).all(1)
+                & (ang.norm(dim=-1) < self.cfg.modify_root_angvel_max).all(1)
+                & (feet < self.cfg.modify_feet_height_max * scale).all(1)
+                & (lengths - self.motion_start_time_steps[batch] >= 3)
+            )
+        return suitable
+
+    def _sample_modification(self, ids):
+        self.compliance_flag[ids] = False
+        self._curve_joint_mask[ids] = False
+        self.modify_countdown[ids] = self.cfg.modify_resample_countdown_steps
+        self._curve_motion_ids[ids] = self.motion_ids[ids]
+        self._curve_start_steps[ids] = self.motion_start_time_steps[ids]
+        self.modify_suitable_flags[ids] = self._suitable_modification(ids)
+        chosen = self.modify_suitable_flags[ids] & (
+            torch.rand(len(ids), device=self.device) < self.cfg.modify_resample_prob
+        )
+        ids = ids[chosen]
+        if not len(ids):
+            return
+        lengths = (
+            self.motion_lib.get_time_step_total(self.motion_ids[ids]) - self.motion_start_time_steps[ids]
+        ).clamp_max(self.cfg.modify_max_frames)
+
+        def randint(low, high):
+            return low + (torch.rand(low.shape, device=self.device) * (high - low + 1)).long()
+
+        span_max = (lengths - 1).clamp_max(self.cfg.modify_ac_len_range[1])
+        span = randint(span_max.clamp_max(self.cfg.modify_ac_len_range[0]), span_max)
+        a = self.motion_start_time_steps[ids] + randint(torch.zeros_like(span), lengths - span - 1)
+        c = a + span
+        low = torch.maximum(a + 1, a + (span * self.cfg.modify_b_ratio_range[0]).ceil().long()).minimum(c - 1)
+        high = torch.maximum(low, a + (span * self.cfg.modify_b_ratio_range[1]).floor().long()).minimum(c - 1)
+        b_first, b_second = randint(low, high), randint(low, high)
+        b1, b2 = torch.minimum(b_first, b_second), torch.maximum(b_first, b_second)
+        self._curve_knots[ids] = torch.stack((a, b1, b2, c), -1)
+        mids = self.motion_ids[ids]
+        q_a = self.motion_lib.get_dof_pos(mids, a)
+        q_c = self.motion_lib.get_dof_pos(mids, c)
+        q_mid = self.motion_lib.get_dof_pos(mids, randint(b1, b2))
+        version = self.motion_lib.dof_pos.data_ptr()
+        if version != self._pose_bank_version:
+            rows = torch.randint(
+                len(self.motion_lib.dof_pos), (self.cfg.modify_joint_pos_bank_size,), device=self.device
+            )
+            self._pose_bank = self.motion_lib.dof_pos[rows].clone()
+            self._pose_bank_version = version
+        q_bank = self._pose_bank[torch.randint(len(self._pose_bank), (len(ids),), device=self.device)]
+        q_b = torch.where(
+            (torch.rand(len(ids), device=self.device) < self.cfg.modify_b_dataset_prob)[:, None], q_bank, q_mid
+        )
+        self._curve_poses[ids] = torch.stack((q_a, q_b, q_c), 1)
+        left = torch.rand(len(ids), device=self.device) < self.cfg.modify_joint_left_prob
+        right = torch.rand(len(ids), device=self.device) < self.cfg.modify_joint_right_prob
+        self._curve_joint_mask[ids[:, None], self.modify_joint_left_ids] = left[:, None]
+        self._curve_joint_mask[ids[:, None], self.modify_joint_right_ids] = right[:, None]
+        self.compliance_flag[ids] = True
+
+    def _refresh_relative_targets(self):
+        delta_ori = torch_transform.get_heading_q(quat_mul(self.robot_anchor_quat_w, quat_inv(self.anchor_quat_w)))
+        origin = self.robot_anchor_pos_w.clone()
+        origin[:, 2] = self.anchor_pos_w[:, 2]
+        orientations = delta_ori[:, None].expand(-1, self.num_bodies, -1)
+        self.body_quat_relative_w = quat_mul(orientations, self.body_quat_w)
+        self.body_pos_relative_w = origin[:, None] + quat_apply(
+            orientations, self.body_pos_w - self.anchor_pos_w[:, None]
+        )
+
+    def _resample_command(self, env_ids):
+        if not self._compliance_ready:
+            return super()._resample_command(env_ids)
+        ids = self._env_indices(env_ids)
+        if not len(ids):
+            return
+        self._clear_reference_cache()
+        if self.motion_lib.dof_pos.data_ptr() != self._reference_library_version:
+            # Loaded motion IDs may now denote different clips after im_resample.
+            self.compliance_flag.zero_()
+            self._curve_joint_mask.zero_()
+            self._curve_motion_ids.fill_(-1)
+            self._reference_library_version = self.motion_lib.dof_pos.data_ptr()
+            zero = torch.zeros(self.num_envs, len(self._wrench_body_ids), 3, device=self.device)
+            self._write_compliance_wrench(zero, zero.clone())
+            self.upper_force_applied.zero_()
+            self.torso_force_applied.zero_()
+            self.torso_torque_applied.zero_()
+        self._resampling_compliance = True
+        try:
+            super()._resample_command(ids)
+        finally:
+            self._resampling_compliance = False
+        # SONIC can replace the clip/start at every reset, unlike the source's
+        # fixed per-environment motion buffer. Old knots cannot follow a new clip.
+        due = (
+            (self.modify_countdown[ids] <= 0)
+            | (self._curve_motion_ids[ids] != self.motion_ids[ids])
+            | (self._curve_start_steps[ids] != self.motion_start_time_steps[ids])
+        )
+        if self.is_evaluating and not self.cfg.compliance_in_eval:
+            self.compliance_flag[ids] = False
+            self._curve_motion_ids[ids] = -1
+        else:
+            self._sample_modification(ids[due])
+        self.force_threshold[ids] = sample_uniform(*self.cfg.force_threshold_range, (len(ids), 1), self.device)
+        self.force_kp[ids] = self.force_threshold[ids] / 0.05
+        self._clear_reference_cache()
+        raw = self.get_reference(source="original")
+        modified = self.get_reference()
+        joint_pos = self.robot.data.joint_pos[ids] + modified["joint_pos"][ids] - raw["joint_pos"][ids]
+        limits = self.robot.data.soft_joint_pos_limits[ids]
+        joint_pos = joint_pos.clamp(limits[..., 0], limits[..., 1])
+        joint_vel = self.robot.data.joint_vel[ids] + modified["joint_vel"][ids] - raw["joint_vel"][ids]
+        self.robot.write_joint_state_to_sim(joint_pos, joint_vel, env_ids=ids)
+        self._write_compliance_wrench(
+            torch.zeros(len(ids), len(self._wrench_body_ids), 3, device=self.device),
+            torch.zeros(len(ids), len(self._wrench_body_ids), 3, device=self.device),
+            ids,
+        )
+        self.upper_force_applied[ids] = 0
+        self.torso_force_applied[ids] = 0
+        self.torso_torque_applied[ids] = 0
+        self._refresh_relative_targets()
+
+    def _set_wrench_limits(self, progress):
+        ramp = (
+            1.0
+            if self.cfg.student_train
+            else min(max(float(progress), 0.0) / self.cfg.net_limit_full_progress, 1.0)
+        )
+        self.net_force_limit.fill_(self.cfg.net_force_limit_max * ramp)
+        self.net_torque_limit.fill_(self.cfg.net_torque_limit_max * ramp)
+
+    def step_schedule(self, progress, iters=None):
+        """An explicit trainer schedule takes precedence over the automatic schedule."""
+        self._manual_compliance_schedule = True
+        self._set_wrench_limits(progress)
+
+    def _write_compliance_wrench(self, forces, torques, env_ids=None):
+        # is_global=True is essential: the force law above already rotates to world.
+        composer = getattr(self.robot, "permanent_wrench_composer", None)
+        write = (
+            composer.set_forces_and_torques if composer is not None else self.robot.set_external_force_and_torque
+        )
+        write(forces=forces, torques=torques, body_ids=self._wrench_body_ids, env_ids=env_ids, is_global=True)
+
+    @torch.no_grad()
+    def apply_compliance_forces(self):
+        """Refresh persistent wrenches; callable before each physics substep."""
+        raw = self.get_reference(source="original")
+        modified = self.get_reference()
+        b, torso = self.upper_force_body_ids, self.torso_body_id
+        ref_quat = modified["body_quat_w"][:, torso, None].expand(-1, len(b), -1)
+        ref_origin = modified["body_pos_w"][:, torso, None]
+        original_local = quat_apply(quat_inv(ref_quat), raw["body_pos_w"][:, b] - ref_origin)
+        target_local = quat_apply(quat_inv(ref_quat), modified["body_pos_w"][:, b] - ref_origin)
+        current_pos = self.robot.data.body_pos_w
+        current_quat = self.robot.data.body_quat_w[:, torso]
+        levers = current_pos[:, b] - current_pos[:, torso, None]
+        current_local = quat_apply(quat_inv(current_quat[:, None].expand(-1, len(b), -1)), levers)
+        t = self.motion_start_time_steps + self.time_steps
+        active = (
+            self.compliance_flag
+            & self._curve_joint_mask.any(-1)
+            & (t >= self._curve_knots[:, 0])
+            & (t <= self._curve_knots[:, 3])
+        )
+        if self.is_evaluating and not self.cfg.compliance_in_eval:
+            active = torch.zeros_like(active)
+        direction = torch.randn_like(levers)
+        direction = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-9)
+        offsets = direction * torch.rand_like(levers[..., :1]) * 0.02
+        forces, torques = compliance_wrench(
+            original_local,
+            target_local,
+            current_local,
+            current_quat,
+            levers,
+            self.force_threshold,
+            self.force_kp,
+            active,
+            offsets,
+            self.net_force_limit,
+            self.net_torque_limit,
+        )
+        self._write_compliance_wrench(forces, torques)
+        self.upper_force_applied.copy_(forces[:, :-1])
+        self.torso_force_applied.copy_(forces[:, -1])
+        self.torso_torque_applied.copy_(torques[:, -1])
+        self.metrics["compliance_active"].copy_(active.float())
+        self.metrics["compliance_force"].copy_(forces[:, :-1].norm(dim=-1).mean(-1))
+        self.metrics["compliance_net_force_limit"].copy_(self.net_force_limit.expand(self.num_envs))
+
+    def capture_adaptive_cursor_snapshot(self):
+        super().capture_adaptive_cursor_snapshot()
+        self.apply_compliance_forces()
+
+    def _update_command(self):
+        self._clear_reference_cache()
+        super()._update_command()
+        self._clear_reference_cache()
+        self.modify_countdown -= 1
+        if not self._manual_compliance_schedule and self.cfg.curriculum_steps is not None:
+            self._set_wrench_limits(self._env.common_step_counter / self.cfg.curriculum_steps)
+        self._refresh_relative_targets()
+        self.apply_compliance_forces()
+
+    def forward_motion_samples(self, env_ids):
+        if not self._compliance_ready:
+            return super().forward_motion_samples(env_ids)
+        self._clear_reference_cache()
+        ids = self._env_indices(env_ids)
+        self._curve_joint_mask[ids] = False
+        self._curve_motion_ids[ids] = -1
+        self.compliance_flag[ids] = False
+        zero = torch.zeros(len(ids), len(self._wrench_body_ids), 3, device=self.device)
+        self._write_compliance_wrench(zero, zero.clone(), ids)
+        self.upper_force_applied[ids] = 0
+        self.torso_force_applied[ids] = 0
+        self.torso_torque_applied[ids] = 0
+        super().forward_motion_samples(env_ids)
+        self._refresh_relative_targets()
+
+    def set_is_evaluating(self, is_evaluating=True):
+        super().set_is_evaluating(is_evaluating)
+        if self._compliance_ready:
+            self._clear_reference_cache()
+            self._refresh_relative_targets()
+            self.apply_compliance_forces()
+
+
 class ForceTrackingCommand(CommandTerm):
     """Apply external perturbation forces and manage compliance state for training robustness.
 
@@ -4333,6 +4910,49 @@ class ForceTrackingCommandCfg(CommandTermCfg):
         "right_wrist_roll_joint",
         "right_wrist_yaw_joint",
     ]
+
+
+@configclass
+class TrackingComplianceCommandCfg(TrackingCommandCfg):
+    """motion_tracking/compliance defaults with SONIC/ELF3 name adaptation.
+
+    Retains SONIC's motion sampling, reference frame layout and reset noise.
+    Height gates are scaled from G1's 0.76 m standing root to the configured
+    robot's standing root. Set scale_height_thresholds=False for absolute gates.
+    The automatic curriculum budget defaults to 100000 SONIC PPO iterations
+    with 24 control steps per rollout; override it for a different run budget,
+    or set None and call step_schedule(progress) from the trainer.
+    """
+
+    class_type: type = TrackingComplianceCommand
+    modify_ac_len_range: tuple[int, int] = (100, 800)
+    modify_b_ratio_range: tuple[float, float] = (0.3, 0.7)
+    modify_fps: float = 50.0
+    modify_b_dataset_prob: float = 0.8
+    modify_joint_left_patterns: tuple[str, ...] = (r"(?:left_|l_).*shoulder.*", r"(?:left_|l_).*elbow.*")
+    modify_joint_right_patterns: tuple[str, ...] = (r"(?:right_|r_).*shoulder.*", r"(?:right_|r_).*elbow.*")
+    modify_resample_countdown_steps: int = 5000
+    modify_resample_prob: float = 0.75
+    modify_joint_left_prob: float = 0.7
+    modify_joint_right_prob: float = 0.7
+    modify_joint_pos_bank_size: int = 20000
+    modify_max_frames: int = 1000
+    modify_root_height_range: tuple[float, float] = (0.6, 0.85)
+    modify_root_speed_max: float = 2.0
+    modify_root_angvel_max: float = 3.0
+    modify_feet_height_max: float = 0.35
+    scale_height_thresholds: bool = True
+    reference_standing_height: float = 0.76
+    # None uses the two wrist bodies from the existing SONIC vr_3point_body.
+    upper_force_body_names: tuple[str, ...] | None = None
+    compliance_torso_body: str = "torso_link"
+    force_threshold_range: tuple[float, float] = (10.0, 20.0)
+    net_force_limit_max: float = 20.0
+    net_torque_limit_max: float = 10.0
+    net_limit_full_progress: float = 0.75
+    student_train: bool = False
+    curriculum_steps: int | None = 2400000
+    compliance_in_eval: bool = False
 
 
 def _get_body_indexes(command: TrackingCommand, body_names: list[str] | None) -> list[int]:
