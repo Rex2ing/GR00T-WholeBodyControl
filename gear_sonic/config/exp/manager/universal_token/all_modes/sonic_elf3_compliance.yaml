@@ -7,6 +7,26 @@ defaults:
   - _self_
 
 manager_env:
+  rewards:
+    tracking_joint_pos:
+      _target_: isaaclab.managers.RewardTermCfg
+      func: gear_sonic.envs.manager_env.mdp:tracking_joint_pos_error
+      weight: 0.5
+      params:
+        command_name: motion
+        sigma: 0.5
+        asset_cfg:
+          _target_: isaaclab.managers.SceneEntityCfg
+          name: robot
+          joint_names:
+            - l_shoulder_y_joint
+            - l_shoulder_x_joint
+            - l_shoulder_z_joint
+            - l_elbow_y_joint
+            - r_shoulder_y_joint
+            - r_shoulder_x_joint
+            - r_shoulder_z_joint
+            - r_elbow_y_joint
   commands:
     motion:
       _target_: gear_sonic.envs.manager_env.mdp.commands.TrackingComplianceCommandCfg

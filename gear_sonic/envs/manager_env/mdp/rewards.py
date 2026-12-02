@@ -55,6 +55,7 @@ class RewardsCfg:
     energy_consumption = None
     is_terminated = None
     upright_penalty = None
+    tracking_joint_pos = None
 
 
 def tracking_anchor_pos_error(
@@ -430,6 +431,18 @@ def tracking_body_ori_error(
         command.body_quat_w[:, tracked], command.robot_body_quat_w[:, tracked]
     )
     return torch.exp(-angular_err.square().mean(dim=-1) / (std * std))
+
+
+def tracking_joint_pos_error(
+    env: ManagerBasedRLEnv, command_name: str, sigma: float, asset_cfg: SceneEntityCfg
+) -> torch.Tensor:
+    """Reward matching the command's current joint targets on the selected joints."""
+    command: TrackingCommand = env.command_manager.get_term(command_name)
+    joint_ids = asset_cfg.joint_ids
+    target = command.joint_pos[:, joint_ids]
+    actual = env.scene[asset_cfg.name].data.joint_pos[:, joint_ids]
+    error = (target - actual).abs().mean(dim=-1)
+    return torch.exp(-error / sigma)
 
 
 def tracking_relative_body_pos_error(
