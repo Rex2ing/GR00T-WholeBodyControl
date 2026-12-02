@@ -156,6 +156,9 @@ class PolicyCfg(ObsGroup):
     # Terrain observations
     height_map_flat = None
 
+    compliance_flag = None
+    original_upper_joint_pos_error = None
+
 
 @configclass
 class PolicyAtmCfg(ObsGroup):
@@ -350,6 +353,9 @@ class PrivilegedCfg(ObsGroup):
 
     # Terrain observations
     height_map_flat = None
+
+    compliance_flag = None
+    modified_wrist_pos_error_b = None
 
 
 @configclass
@@ -568,23 +574,34 @@ def command_max_multi_future(env: ManagerBasedEnv, command_name: str) -> torch.T
 
 
 def command_multi_future(
-    env: ManagerBasedEnv, command_name: str, non_flatten=False
+    env: ManagerBasedEnv, command_name: str, non_flatten=False, source: str | None = None
 ) -> torch.Tensor:
-    """Get reference body positions in body-local frame for multiple future frames.
+    """Get multi-frame reference joint positions followed by joint velocities.
 
     Args:
         command_name: Name of the tracking command term.
-        non_flatten: If True, return shape (num_envs, num_future_frames, num_bodies * 3).
-
-    Returns:
-        torch.Tensor: Body positions, shape (num_envs, num_future_frames * num_bodies * 3)
-            when flattened.
+        non_flatten: Reshape the packed features to (num_envs, num_future_frames, -1).
+        source: Explicit "original" or "modified" reference for a compliance command.
+            By default, use the tracking command's normal reference.
     """
     command: commands.TrackingCommand = env.command_manager.get_term(command_name)
-    if non_flatten:
-        return command.command_multi_future.reshape(command.num_envs, command.num_future_frames, -1)
+    if source is None:
+        features = command.command_multi_future
     else:
-        return command.command_multi_future
+        if not isinstance(command, commands.TrackingComplianceCommand):
+            raise TypeError("An explicit reference source requires TrackingComplianceCommand")
+        reference = command.get_reference(source=source, horizon="future")
+        # Keep the tokenizer and reconstruction layout: all positions, then all velocities.
+        features = torch.cat(
+            (
+                reference["joint_pos"].reshape(command.num_envs, -1),
+                reference["joint_vel"].reshape(command.num_envs, -1),
+            ),
+            dim=-1,
+        )
+    if non_flatten:
+        return features.reshape(command.num_envs, command.num_future_frames, -1)
+    return features
 
 
 def command_multi_future_joint_pos(
@@ -1831,6 +1848,39 @@ def soma_root_ori_b_mf(env: ManagerBasedEnv, command_name: str, non_flatten=True
     else:
         rot = command.soma_root_quat_w_dif_l_multi_future.reshape(env.num_envs, -1)
     return rot
+
+
+def compliance_flag_obs(
+    env: ManagerBasedEnv,
+    command_name: str,
+    force_scale: float = 1.0,
+    stiffness_scale: float = 1.0,
+) -> torch.Tensor:
+    """Return the mode flag and scaled force threshold and virtual stiffness."""
+    command: commands.TrackingComplianceCommand = env.command_manager.get_term(command_name)
+    flag, threshold, stiffness = command.compliance_flag_obs().unbind(dim=-1)
+    return torch.stack((flag, threshold * force_scale, stiffness * stiffness_scale), dim=-1)
+
+
+def original_upper_joint_pos_error(
+    env: ManagerBasedEnv, command_name: str, asset_cfg: SceneEntityCfg
+) -> torch.Tensor:
+    """Return original target joint angles minus measured angles, in radians."""
+    command: commands.TrackingComplianceCommand = env.command_manager.get_term(command_name)
+    reference = command.get_reference(source="original", horizon="current")
+    joint_ids = asset_cfg.joint_ids
+    return reference["joint_pos"][:, joint_ids] - env.scene[asset_cfg.name].data.joint_pos[:, joint_ids]
+
+
+def modified_wrist_pos_error_b(
+    env: ManagerBasedEnv, command_name: str, body_names: list[str]
+) -> torch.Tensor:
+    """Return reward-aligned wrist position errors in the robot anchor frame."""
+    command: commands.TrackingComplianceCommand = env.command_manager.get_term(command_name)
+    body_ids = [command.cfg.body_names.index(name) for name in body_names]
+    error_w = command.body_pos_relative_w[:, body_ids] - command.robot_body_pos_w[:, body_ids]
+    anchor_quat = command.robot_anchor_quat_w[:, None, :].expand(-1, len(body_ids), -1)
+    return quat_apply_inverse(anchor_quat, error_w).reshape(command.num_envs, -1)
 
 
 def compliance(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:

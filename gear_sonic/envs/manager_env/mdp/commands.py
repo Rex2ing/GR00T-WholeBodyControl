@@ -3891,7 +3891,7 @@ class TrackingComplianceCommand(TrackingCommand):
         self._curve_joint_mask[ids] = False
         self.modify_countdown[ids] = self.cfg.modify_resample_countdown_steps
         self._curve_motion_ids[ids] = self.motion_ids[ids]
-        self._curve_start_steps[ids] = self.motion_start_time_steps[ids]
+        self._curve_start_steps[ids] = self.motion_start_time_steps[ids].long()
         self.modify_suitable_flags[ids] = self._suitable_modification(ids)
         chosen = self.modify_suitable_flags[ids] & (
             torch.rand(len(ids), device=self.device) < self.cfg.modify_resample_prob

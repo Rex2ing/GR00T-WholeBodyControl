@@ -1,0 +1,7 @@
+compliance_flag:
+  _target_: isaaclab.managers.ObservationTermCfg
+  func: gear_sonic.envs.manager_env.mdp:compliance_flag_obs
+  params:
+    command_name: motion
+    force_scale: 0.05       # 1 / 20 N
+    stiffness_scale: 0.0025 # 1 / 400 N/m

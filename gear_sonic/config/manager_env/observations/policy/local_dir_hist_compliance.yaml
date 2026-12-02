@@ -1,0 +1,23 @@
+defaults:
+  - local_dir_hist@_here_
+  - ../terms/compliance_flag@_here_
+  - _self_
+
+original_upper_joint_pos_error:
+  _target_: isaaclab.managers.ObservationTermCfg
+  func: gear_sonic.envs.manager_env.mdp:original_upper_joint_pos_error
+  params:
+    command_name: motion
+    asset_cfg:
+      _target_: isaaclab.managers.SceneEntityCfg
+      name: robot
+      preserve_order: true
+      joint_names:
+        - l_shoulder_y_joint
+        - l_shoulder_x_joint
+        - l_shoulder_z_joint
+        - l_elbow_y_joint
+        - r_shoulder_y_joint
+        - r_shoulder_x_joint
+        - r_shoulder_z_joint
+        - r_elbow_y_joint
