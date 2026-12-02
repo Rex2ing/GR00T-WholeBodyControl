@@ -6,6 +6,10 @@ defaults:
 original_upper_joint_pos_error:
   _target_: isaaclab.managers.ObservationTermCfg
   func: gear_sonic.envs.manager_env.mdp:original_upper_joint_pos_error
+  noise:
+    _target_: isaaclab.utils.noise.AdditiveUniformNoiseCfg
+    n_min: -0.01
+    n_max: 0.01
   params:
     command_name: motion
     asset_cfg:

@@ -356,6 +356,7 @@ class PrivilegedCfg(ObsGroup):
 
     compliance_flag = None
     modified_wrist_pos_error_b = None
+    original_upper_joint_pos_error = None
 
 
 @configclass
