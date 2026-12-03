@@ -1,0 +1,5 @@
+_target_: gear_sonic.envs.manager_env.mdp.curriculum.compliance_wrench_curriculum
+_partial_: true
+net_limit_full_progress: 0.75
+net_force_limit_max: 20.0
+net_torque_limit_max: 10.0

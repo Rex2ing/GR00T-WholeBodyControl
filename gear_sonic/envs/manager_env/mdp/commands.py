@@ -3617,10 +3617,8 @@ class TrackingComplianceCommand(TrackingCommand):
             or cfg.modify_joint_pos_bank_size < 1
         ):
             raise ValueError("Modification window, countdown and pose bank sizes must be positive")
-        if cfg.net_limit_full_progress <= 0 or cfg.curriculum_steps is not None and cfg.curriculum_steps <= 0:
-            raise ValueError("Curriculum durations must be positive")
-        if cfg.reference_standing_height <= 0 or min(cfg.net_force_limit_max, cfg.net_torque_limit_max) < 0:
-            raise ValueError("Standing height must be positive and wrench limits nonnegative")
+        if cfg.reference_standing_height <= 0:
+            raise ValueError("Standing height must be positive")
 
         def joint_ids(patterns):
             ids = [
@@ -3683,11 +3681,9 @@ class TrackingComplianceCommand(TrackingCommand):
         self.net_torque_limit = torch.zeros((), device=self.device)
         self._reference_cache = {}
         self._resampling_compliance = False
-        self._manual_compliance_schedule = False
         self._pose_bank_version = None
         self._reference_library_version = self.motion_lib.dof_pos.data_ptr()
         self._compliance_ready = True
-        self._set_wrench_limits(0.0)
         for name in ("compliance_active", "compliance_force", "compliance_net_force_limit"):
             self.metrics[name] = torch.zeros(n, device=self.device)
 
@@ -4002,20 +3998,6 @@ class TrackingComplianceCommand(TrackingCommand):
         self.torso_torque_applied[ids] = 0
         self._refresh_relative_targets()
 
-    def _set_wrench_limits(self, progress):
-        ramp = (
-            1.0
-            if self.cfg.student_train
-            else min(max(float(progress), 0.0) / self.cfg.net_limit_full_progress, 1.0)
-        )
-        self.net_force_limit.fill_(self.cfg.net_force_limit_max * ramp)
-        self.net_torque_limit.fill_(self.cfg.net_torque_limit_max * ramp)
-
-    def step_schedule(self, progress, iters=None):
-        """An explicit trainer schedule takes precedence over the automatic schedule."""
-        self._manual_compliance_schedule = True
-        self._set_wrench_limits(progress)
-
     def _write_compliance_wrench(self, forces, torques, env_ids=None):
         # is_global=True is essential: the force law above already rotates to world.
         composer = getattr(self.robot, "permanent_wrench_composer", None)
@@ -4080,8 +4062,6 @@ class TrackingComplianceCommand(TrackingCommand):
         super()._update_command()
         self._clear_reference_cache()
         self.modify_countdown -= 1
-        if not self._manual_compliance_schedule and self.cfg.curriculum_steps is not None:
-            self._set_wrench_limits(self._env.common_step_counter / self.cfg.curriculum_steps)
         self._refresh_relative_targets()
         self.apply_compliance_forces()
 
@@ -4919,9 +4899,6 @@ class TrackingComplianceCommandCfg(TrackingCommandCfg):
     Retains SONIC's motion sampling, reference frame layout and reset noise.
     Height gates are scaled from G1's 0.76 m standing root to the configured
     robot's standing root. Set scale_height_thresholds=False for absolute gates.
-    The automatic curriculum budget defaults to 100000 SONIC PPO iterations
-    with 24 control steps per rollout; override it for a different run budget,
-    or set None and call step_schedule(progress) from the trainer.
     """
 
     class_type: type = TrackingComplianceCommand
@@ -4947,11 +4924,6 @@ class TrackingComplianceCommandCfg(TrackingCommandCfg):
     upper_force_body_names: tuple[str, ...] | None = None
     compliance_torso_body: str = "torso_link"
     force_threshold_range: tuple[float, float] = (10.0, 20.0)
-    net_force_limit_max: float = 20.0
-    net_torque_limit_max: float = 10.0
-    net_limit_full_progress: float = 0.75
-    student_train: bool = False
-    curriculum_steps: int | None = 2400000
     compliance_in_eval: bool = False
 
 

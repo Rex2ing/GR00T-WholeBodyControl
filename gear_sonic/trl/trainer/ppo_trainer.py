@@ -6,6 +6,7 @@ import os
 
 import accelerate
 from accelerate import utils as accelerate_utils
+from hydra.utils import instantiate
 import numpy as np
 import torch
 from torch import nn
@@ -361,6 +362,7 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
         local_seed=None,
         schedule_dict=None,
         accelerator=None,
+        compliance_curriculum=None,
         **kwargs,
     ) -> None:
         """Initialize the PPO trainer, models, optimizer, storage, and optionally load a checkpoint.
@@ -389,10 +391,12 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
             local_seed: Per-process random seed for reproducibility under DDP.
             schedule_dict: Dict defining parameter schedules over training steps.
             accelerator: HuggingFace ``Accelerator`` instance for distributed training.
+            compliance_curriculum: Optional config for the compliance wrench curriculum.
             **kwargs: Extra keyword arguments forwarded to ``_init_trl`` (e.g.
                 ``disc_model`` for discriminator-based training).
         """
         self.accelerator = accelerator
+        self.compliance_curriculum = instantiate(compliance_curriculum)
         self._init_trl(
             args,
             config,
@@ -1713,6 +1717,11 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
                     obs_dict = self.env.reset_all()
                     for obs_key in obs_dict.keys():  # noqa: SIM118
                         obs_dict[obs_key] = obs_dict[obs_key].to(device)
+
+            if self.compliance_curriculum is not None:
+                self.compliance_curriculum(
+                    self.env.motion_command, self.state.global_step / args.num_total_batches
+                )
 
             with torch.no_grad():
                 with models_utils.unwrap_model_for_generation(

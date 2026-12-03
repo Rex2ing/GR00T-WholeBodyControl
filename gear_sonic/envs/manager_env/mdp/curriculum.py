@@ -5,11 +5,7 @@ from __future__ import annotations
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Common functions that can be used to create curriculum for the learning environment.
-
-The functions can be passed to the :class:`isaaclab.managers.CurriculumTermCfg` object to enable
-the curriculum introduced by the function.
-"""
+"""Curriculum functions for the environment and PPO training."""
 
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
@@ -22,6 +18,8 @@ import torch
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
+
+    from gear_sonic.envs.manager_env.mdp.commands import TrackingComplianceCommand
 
 
 @configclass
@@ -106,3 +104,16 @@ def linear_curriculum(env, env_ids, original_value, values, num_steps):
 
     # After last milestone → final value
     return values[-1]
+
+
+def compliance_wrench_curriculum(
+    command: TrackingComplianceCommand,
+    progress: float,
+    net_limit_full_progress: float,
+    net_force_limit_max: float,
+    net_torque_limit_max: float,
+) -> None:
+    """Ramp up the net compliance force and torque limits with PPO training progress."""
+    ramp = min(max(progress, 0.0) / net_limit_full_progress, 1.0)
+    command.net_force_limit.fill_(net_force_limit_max * ramp)
+    command.net_torque_limit.fill_(net_torque_limit_max * ramp)

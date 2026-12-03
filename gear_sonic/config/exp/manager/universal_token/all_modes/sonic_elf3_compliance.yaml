@@ -2,6 +2,7 @@
 
 defaults:
   - /exp/manager/universal_token/all_modes/sonic_elf3
+  - /curriculum@trainer.compliance_curriculum: elf3_compliance
   - override /manager_env/observations/policy: local_dir_hist_compliance
   - override /manager_env/observations/critic: privileged_mf_hist_compliance
   - _self_
